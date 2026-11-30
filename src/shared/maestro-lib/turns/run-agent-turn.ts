@@ -95,7 +95,6 @@ import {
 	type GrokAcpNegotiation,
 	type GrokRouteRequirements,
 	type GrokRouteSnapshot,
-	grokNativeStateFor,
 } from '../grok/route';
 import {
 	runTurn,
@@ -648,7 +647,6 @@ export async function runAgentTurn(
 			host: 'unobserved',
 			configGeneration: 'unobserved',
 			target: plan.target.kind,
-			native: { state: grokNativeStateFor(null) },
 		});
 		if (!preliminary.ok)
 			return abandon('grok-route-refused', `${preliminary.message} Nothing was started.`);
@@ -889,7 +887,6 @@ export async function runAgentTurn(
 				scope,
 			}),
 			target: scope.host.kind === 'local' ? 'local' : 'remote',
-			native: { state: grokNativeStateFor(null) },
 		};
 		const negotiation = beginGrokAcpNegotiation(grokAcp.requirements, snapshot);
 		if (!negotiation.ok)
