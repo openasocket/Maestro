@@ -16,6 +16,8 @@ vi.mock('fs', () => {
 	const mod = {
 		readFileSync: (...args: unknown[]) => mockReadFileSync(...args),
 		readdirSync: (...args: unknown[]) => mockReaddirSync(...args),
+		// No symlinks in these trees: every path is already its own real path.
+		realpathSync: (p: string) => p,
 		statSync: () => {
 			throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
 		},

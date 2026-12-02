@@ -104,6 +104,60 @@ describe('scanTaskFilesNow on a real tree', () => {
 		expect(scanned('missing/**/*.md')).toEqual([]);
 	});
 
+	describe.skipIf(process.platform === 'win32')('a static folder reached through a symlink', () => {
+		let outside: string;
+
+		beforeEach(() => {
+			outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cue-task-outside-'));
+			fs.writeFileSync(path.join(outside, 'secret.md'), `${TASK}- [ ] outside\n`);
+		});
+
+		afterEach(() => {
+			fs.rmSync(outside, { recursive: true, force: true });
+		});
+
+		it('hostile: never reads files outside the project', () => {
+			fs.symlinkSync(outside, path.join(root, 'linked'));
+			expect(scanned('linked/**/*.md')).toEqual([]);
+			expect(scanned('linked/*.md')).toEqual([]);
+		});
+
+		it('hostile: a symlinked ancestor of the static folder is outside too', () => {
+			fs.mkdirSync(path.join(outside, 'deep'));
+			fs.writeFileSync(path.join(outside, 'deep', 'more.md'), TASK);
+			fs.symlinkSync(outside, path.join(root, 'linked'));
+			expect(scanned('linked/deep/*.md')).toEqual([]);
+		});
+
+		it('still scans a symlink that stays inside the project', () => {
+			fs.symlinkSync(path.join(root, 'tasks'), path.join(root, 'alias'));
+			expect(scanned('alias/*.md')).toEqual(['alias/a.md']);
+		});
+
+		it('hostile: the polling scanner never fires for an outside file', async () => {
+			fs.symlinkSync(outside, path.join(root, 'linked'));
+			vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval'] });
+			const onEvent = vi.fn();
+			const stop = createCueTaskScanner({
+				watchGlob: 'linked/**/*.md',
+				pollMinutes: 1,
+				projectRoot: root,
+				onEvent,
+				onLog: vi.fn(),
+				triggerName: 'outside',
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(2_000);
+				fs.writeFileSync(path.join(outside, 'secret.md'), `${TASK}- [ ] changed\n`);
+				fs.writeFileSync(path.join(outside, 'new.md'), TASK);
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(onEvent).not.toHaveBeenCalled();
+			} finally {
+				stop();
+			}
+		});
+	});
+
 	it('walks a folder whose name only starts with ..', () => {
 		write('..notes/n.md');
 		expect(scanned('..notes/*.md')).toEqual(['..notes/n.md']);
@@ -171,4 +225,78 @@ describe('scanTaskFilesNow on a real tree', () => {
 			fs.rmSync(outside, { recursive: true, force: true });
 		}
 	});
+	it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+		'hostile: a folder unreadable at startup is seeded when it can be read, then fires for new files',
+		async () => {
+			const locked = path.join(root, 'tasks', 'sub');
+			write('tasks/sub/x.md');
+			write('tasks/sub/y.md');
+			fs.chmodSync(locked, 0o000);
+			const events: CueEvent[] = [];
+			const logs: string[] = [];
+			vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval'] });
+			const stop = createCueTaskScanner({
+				watchGlob: 'tasks/**/*.md',
+				pollMinutes: 1,
+				projectRoot: root,
+				onEvent: (e) => events.push(e),
+				onLog: (_level, message) => logs.push(message),
+				triggerName: 'recover',
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(2_000); // startup: sub/ cannot be listed
+				fs.chmodSync(locked, 0o755);
+				await vi.advanceTimersByTimeAsync(60_000); // readable again: seed, do not fire
+				expect(events).toEqual([]);
+				expect(logs.some((m) => m.includes('seeded task file') && m.includes('x.md'))).toBe(true);
+
+				write('tasks/sub/new.md');
+				fs.writeFileSync(path.join(locked, 'x.md'), `${TASK}- [ ] edited\n`);
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(events.map((e) => path.basename(String(e.payload.path))).sort()).toEqual([
+					'new.md',
+					'x.md',
+				]);
+			} finally {
+				stop();
+				fs.chmodSync(locked, 0o755);
+				vi.useRealTimers();
+			}
+		}
+	);
+
+	it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+		'hostile: a still-locked folder below a recovered one keeps waiting for its seed',
+		async () => {
+			const outer = path.join(root, 'tasks', 'sub');
+			const inner = path.join(outer, 'inner');
+			write('tasks/sub/x.md');
+			write('tasks/sub/inner/z.md');
+			fs.chmodSync(inner, 0o000);
+			fs.chmodSync(outer, 0o000);
+			const events: CueEvent[] = [];
+			vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval'] });
+			const stop = createCueTaskScanner({
+				watchGlob: 'tasks/**/*.md',
+				pollMinutes: 1,
+				projectRoot: root,
+				onEvent: (e) => events.push(e),
+				onLog: () => {},
+				triggerName: 'nested',
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(2_000); // startup: sub/ locked
+				fs.chmodSync(outer, 0o755);
+				await vi.advanceTimersByTimeAsync(60_000); // sub/ seeded; inner/ still locked
+				fs.chmodSync(inner, 0o755);
+				await vi.advanceTimersByTimeAsync(60_000); // inner/ seeded, not fired
+				expect(events).toEqual([]);
+			} finally {
+				stop();
+				fs.chmodSync(inner, 0o755);
+				fs.chmodSync(outer, 0o755);
+				vi.useRealTimers();
+			}
+		}
+	);
 });

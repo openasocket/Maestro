@@ -98,7 +98,11 @@ const DIRECTORY_STATS = { isFile: () => false };
  * 900k-file `target/` on the main thread every `poll_minutes`.
  *
  * Throws when the project root cannot be read. A static folder that does not
- * exist yet, or that lies outside the project, matches nothing.
+ * exist yet, or that lies outside the project, matches nothing. "Outside" is
+ * decided on real paths: a project folder that is a symlink to somewhere else
+ * (`docs -> /elsewhere`) is outside, so a scan never reads, hashes or sends
+ * the contents of files beyond the project. The walk itself never descends
+ * into a symlinked folder below the static one.
  */
 interface MatchingFiles {
 	files: string[];
@@ -107,6 +111,12 @@ interface MatchingFiles {
 	 * folder swapped out mid-walk). What lies below them is unknown, not gone.
 	 */
 	unreadableDirs: string[];
+}
+
+/** Whether `target` is `root` or lies below it (a leading `..` SEGMENT escapes). */
+function isInsideOrSame(root: string, target: string): boolean {
+	const rel = path.relative(root, target);
+	return !(rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
 }
 
 function listMatchingFiles(projectRoot: string, watchGlob: string): MatchingFiles {
@@ -119,10 +129,27 @@ function listMatchingFiles(projectRoot: string, watchGlob: string): MatchingFile
 
 	// A glob such as `../other/*.md` must not walk outside the project. Only a
 	// leading `..` SEGMENT escapes; a folder named `..notes` is inside.
-	const fromRoot = path.relative(rootAbs, startAbs);
-	if (fromRoot === '..' || fromRoot.startsWith(`..${path.sep}`) || path.isAbsolute(fromRoot)) {
+	if (!isInsideOrSame(rootAbs, startAbs)) {
 		fs.readdirSync(rootAbs);
 		return results;
+	}
+
+	// The same rule on real paths: `readdirSync` follows a symlink in the static
+	// folder's own path, so `docs -> /elsewhere` would otherwise walk, read and
+	// report files outside the project as `docs/...`.
+	if (startAbs !== rootAbs) {
+		const rootReal = fs.realpathSync(rootAbs);
+		let startReal: string;
+		try {
+			startReal = fs.realpathSync(startAbs);
+		} catch (err) {
+			// Not there yet: nothing to remember, as the walk below would decide.
+			if ((err as NodeJS.ErrnoException).code === 'ENOENT') return results;
+			// Unreadable on the way down: unknown this poll, not empty.
+			results.unreadableDirs.push(path.relative(rootAbs, startAbs));
+			return results;
+		}
+		if (!isInsideOrSame(rootReal, startReal)) return results;
 	}
 
 	const walk = (dir: string): void => {
@@ -208,6 +235,18 @@ export function createCueTaskScanner(config: CueTaskScannerConfig): () => void {
 	// Track content hashes per file to only trigger on changes
 	const fileHashes = new Map<string, string>();
 	let initialScanComplete = false;
+	// Root-relative folders that could not be listed while their contents were
+	// still owed a seed: unreadable at startup, or below such a folder. Their
+	// files are seeded, not fired, the first time they can be read, so access
+	// coming back does not start automation for a folder of unchanged tasks.
+	// Only folders still unreadable stay here, so it never outgrows them.
+	let awaitingSeed = new Set<string>();
+	const underAny = (relPath: string, dirs: ReadonlySet<string>): boolean => {
+		for (const dir of dirs) {
+			if (relPath === dir || relPath.startsWith(dir + path.sep)) return true;
+		}
+		return false;
+	};
 
 	function hashContent(content: string): string {
 		return crypto.createHash('sha256').update(content).digest('hex');
@@ -222,6 +261,14 @@ export function createCueTaskScanner(config: CueTaskScannerConfig): () => void {
 
 		try {
 			const { files: matchedFiles, unreadableDirs } = listMatchingFiles(projectRoot, watchGlob);
+
+			// Seed what an earlier unreadable-while-seeding folder now shows; keep
+			// owing a seed to whatever is still unreadable under it (or at all,
+			// before the first scan completes).
+			const seedingFolders = awaitingSeed;
+			awaitingSeed = new Set(
+				unreadableDirs.filter((dir) => !initialScanComplete || underAny(dir, seedingFolders))
+			);
 
 			// Forget files that no longer match so the hash map cannot only grow.
 			// A file under a folder that could not be listed this time keeps its
@@ -257,9 +304,10 @@ export function createCueTaskScanner(config: CueTaskScannerConfig): () => void {
 
 				fileHashes.set(relPath, hash);
 
-				// Seed only at startup. New or returning files after that must fire
-				// when they have pending tasks, even if their old hash was pruned.
-				if (!initialScanComplete) {
+				// Seed only at startup, or for a folder first read after an unreadable
+				// startup. New or returning files after that must fire when they have
+				// pending tasks, even if their old hash was pruned.
+				if (!initialScanComplete || underAny(relPath, seedingFolders)) {
 					onLog('info', `[CUE] "${triggerName}" seeded task file: ${relPath}`);
 					continue;
 				}
